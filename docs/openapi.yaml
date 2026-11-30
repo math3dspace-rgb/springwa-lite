@@ -1,0 +1,268 @@
+openapi: 3.0.3
+info:
+  title: SpringWA webhook API
+  version: 0.1.0
+  description: |
+    Webhook endpoints that Meta's WhatsApp Cloud API calls when customers message a client's number.
+
+    Flow: customer's phone -> Meta -> `POST /webhook` -> reply sent back through the Graph API.
+
+    These endpoints are called by Meta, not by people. To test `POST /webhook` by hand, you need a valid
+    `X-Hub-Signature-256` header (HMAC-SHA256 of the exact request body, keyed with your app secret):
+
+    ```
+    BODY='{"object":"whatsapp_business_account","entry":[]}'
+    SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WHATSAPP_APP_SECRET" | sed 's/^.* //')
+    curl -X POST http://localhost:8080/webhook \
+      -H "Content-Type: application/json" \
+      -H "X-Hub-Signature-256: sha256=$SIG" \
+      -d "$BODY"
+    ```
+servers:
+  - url: http://localhost:8080
+    description: Local development
+  - url: https://YOUR-NGROK-ADDRESS.ngrok-free.app
+    description: ngrok tunnel (replace with your address)
+tags:
+  - name: Webhook
+    description: Called by Meta
+  - name: Operations
+    description: Health checks
+paths:
+  /webhook:
+    get:
+      tags: [Webhook]
+      summary: Verify the webhook
+      description: |
+        Meta calls this once when you click "Verify and save" in WhatsApp > Configuration.
+        If `hub.mode` is `subscribe` and `hub.verify_token` matches `WHATSAPP_VERIFY_TOKEN`,
+        the app returns `hub.challenge` as plain text.
+      operationId: verifyWebhook
+      parameters:
+        - name: hub.mode
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [subscribe]
+        - name: hub.verify_token
+          in: query
+          required: true
+          description: Must equal WHATSAPP_VERIFY_TOKEN
+          schema:
+            type: string
+          example: change-me-to-a-long-random-string
+        - name: hub.challenge
+          in: query
+          required: true
+          description: Random value from Meta, echoed back on success
+          schema:
+            type: string
+          example: "1158201444"
+      responses:
+        "200":
+          description: Verified; the body is the challenge value
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: "1158201444"
+        "403":
+          description: Wrong mode, wrong verify token, or missing challenge
+    post:
+      tags: [Webhook]
+      summary: Receive messages and status updates
+      description: |
+        Meta sends every incoming customer message here, plus delivery and read receipts (`statuses`).
+        The app checks the signature, answers 200 immediately, and processes messages in the background.
+        Receipts are ignored for now. Duplicate message IDs are skipped.
+      operationId: receiveWebhook
+      parameters:
+        - name: X-Hub-Signature-256
+          in: header
+          required: true
+          description: "`sha256=` + hex HMAC-SHA256 of the raw body, keyed with the Meta app secret"
+          schema:
+            type: string
+            pattern: "^sha256=[0-9a-f]{64}$"
+          example: sha256=60b2e09855b25cf88d59953a4025f83bc48cd03865abe988e974b754c7a285e8
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookPayload"
+            examples:
+              textMessage:
+                summary: Customer sends a text
+                value:
+                  object: whatsapp_business_account
+                  entry:
+                    - id: "102290129340398"
+                      changes:
+                        - field: messages
+                          value:
+                            messaging_product: whatsapp
+                            metadata:
+                              display_phone_number: "15550001111"
+                              phone_number_id: "106540352242922"
+                            contacts:
+                              - wa_id: "27821234567"
+                                profile:
+                                  name: Lerato
+                            messages:
+                              - from: "27821234567"
+                                id: wamid.HBgLMjc4MjEyMzQ1NjcVAgASGBQzQTRBNjU5OUFFRTAzODEwMTQ0RgA=
+                                timestamp: "1763240000"
+                                type: text
+                                text:
+                                  body: What are your opening hours?
+              deliveryReceipt:
+                summary: Delivery receipt (ignored)
+                value:
+                  object: whatsapp_business_account
+                  entry:
+                    - id: "102290129340398"
+                      changes:
+                        - field: messages
+                          value:
+                            messaging_product: whatsapp
+                            metadata:
+                              display_phone_number: "15550001111"
+                              phone_number_id: "106540352242922"
+                            statuses:
+                              - id: wamid.HBgLMjc4MjEyMzQ1NjcVAgARGBI1RjQyNUE3NEYxMzAzMzQ5MkEA
+                                status: delivered
+                                timestamp: "1763240005"
+                                recipient_id: "27821234567"
+      responses:
+        "200":
+          description: Received. Also returned when the body can't be parsed, so Meta doesn't keep retrying.
+        "401":
+          description: Missing or invalid X-Hub-Signature-256
+  /actuator/health:
+    get:
+      tags: [Operations]
+      summary: Health check
+      description: For your VPS or uptime monitor.
+      operationId: health
+      responses:
+        "200":
+          description: App is up
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: UP
+components:
+  schemas:
+    WebhookPayload:
+      type: object
+      required: [object, entry]
+      properties:
+        object:
+          type: string
+          description: Only whatsapp_business_account is processed
+          example: whatsapp_business_account
+        entry:
+          type: array
+          items:
+            $ref: "#/components/schemas/Entry"
+    Entry:
+      type: object
+      properties:
+        id:
+          type: string
+          description: WhatsApp Business Account ID
+        changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/Change"
+    Change:
+      type: object
+      properties:
+        field:
+          type: string
+          description: Only "messages" is processed
+          example: messages
+        value:
+          $ref: "#/components/schemas/ChangeValue"
+    ChangeValue:
+      type: object
+      properties:
+        messaging_product:
+          type: string
+          example: whatsapp
+        metadata:
+          $ref: "#/components/schemas/Metadata"
+        contacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/Contact"
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/Message"
+        statuses:
+          type: array
+          description: Delivery and read receipts; currently ignored
+          items:
+            $ref: "#/components/schemas/Status"
+    Metadata:
+      type: object
+      properties:
+        display_phone_number:
+          type: string
+        phone_number_id:
+          type: string
+          description: Which of your numbers received the message; a multi-number app uses it to pick the business
+    Contact:
+      type: object
+      properties:
+        wa_id:
+          type: string
+          description: Customer's WhatsApp number
+          example: "27821234567"
+        profile:
+          type: object
+          properties:
+            name:
+              type: string
+              example: Lerato
+    Message:
+      type: object
+      properties:
+        from:
+          type: string
+          example: "27821234567"
+        id:
+          type: string
+          description: Message ID (wamid...), used to skip duplicates
+        timestamp:
+          type: string
+          description: Unix time in seconds, as a string
+        type:
+          type: string
+          description: Only text gets a full reply for now; other types get a "please type" reply
+          enum: [text, image, audio, video, document, sticker, location, contacts, button, interactive, reaction, unsupported]
+        text:
+          type: object
+          properties:
+            body:
+              type: string
+              example: What are your opening hours?
+    Status:
+      type: object
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum: [sent, delivered, read, failed]
+        timestamp:
+          type: string
+        recipient_id:
+          type: string
